@@ -36,7 +36,7 @@ from apps.core import events
 from apps.orders.models import FulfillmentStatus, Order
 from apps.orders.models import PaymentStatus as OrderPaymentStatus
 
-from . import services
+from . import services, transitions
 from .models import (
     Payment,
     PaymentStatus,
@@ -74,7 +74,7 @@ def refundable_payment(order: Order) -> Payment | None:
 
 def remaining_amount(payment: Payment) -> Decimal:
     """Сколько ещё можно вернуть по платежу."""
-    return payment.amount - services._refunded_total(payment.pk)
+    return payment.amount - transitions.refunded_total(payment.pk)
 
 
 def request_deadline(order: Order) -> datetime | None:

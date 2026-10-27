@@ -14,15 +14,17 @@
 from __future__ import annotations
 
 import logging
+from decimal import Decimal
 
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 
 from apps.core import events
 from apps.orders.models import FulfillmentStatus, Order
 from apps.orders.models import PaymentStatus as OrderPaymentStatus
 
-from .models import Payment, PaymentStatus
+from .models import Payment, PaymentStatus, Refund, RefundStatus
 
 logger = logging.getLogger(__name__)
 
@@ -193,15 +195,41 @@ def apply_waiting_capture(payment: Payment, *, extra_fields=None):
     payment.save(update_fields=["status", *(extra_fields or []), "updated_at"])
 
 
+def refunded_total(payment_id: int) -> Decimal:
+    """Сумма успешных возвратов по платежу — то, что уже вернулось покупателю."""
+    agg = Refund.objects.filter(payment_id=payment_id, status=RefundStatus.SUCCEEDED).aggregate(
+        s=Sum("amount")
+    )
+    return agg["s"] or Decimal("0")
+
+
+def apply_refund_status(payment: Payment, *, full: bool, extra_fields=None) -> None:
+    """Статус платежа и заказа после возврата — без строки реестра и без события.
+
+    Нужен, когда факт возврата достоверен (статус с ``/status`` кассы), а сумма — нет:
+    строку реестра на неизвестную сумму не пишем, уведомление покупателю без
+    ``refund_id`` не шлём (ADR-0009), но состояние с кассой расходиться не должно.
+    """
+    payment.status = PaymentStatus.REFUNDED if full else PaymentStatus.PARTIALLY_REFUNDED
+    payment.save(update_fields=["status", *(extra_fields or []), "updated_at"])
+
+    order_status = order_status_after_refund(payment.order_id, payment_id=payment.pk, full=full)
+    Order.objects.filter(pk=payment.order_id).update(payment_status=order_status)
+
+
 def apply_refunded(
     payment: Payment, *, refund_amount, full: bool, reference: str, extra_fields=None
 ):
-    """Деньги вернулись покупателю — по нашей команде или из ЛК кассы.
+    """Деньги вернулись покупателю из ЛК кассы — записать строку реестра.
 
-    Ledger-строку возврата пишем в обоих случаях: возврат, сделанный менеджером
-    в личном кабинете кассы, — такое же движение денег, и без строки суммы по
-    заказу перестают сходиться, а уведомление покупателю теряет ключ
-    идемпотентности (ADR-0009: ключ — конкретная операция, а не заказ).
+    Возврат, сделанный менеджером в личном кабинете кассы, — такое же движение
+    денег, как возврат кнопкой сайта: без строки суммы по заказу перестают
+    сходиться, а уведомление покупателю теряет ключ идемпотентности (ADR-0009:
+    ключ — конкретная операция, а не заказ).
+
+    Сюда доходят только возвраты, которых сайт сам не делал: уведомление о
+    возврате, проведённом через ``services.refund``, строку реестра не создаёт
+    (её уже написал сам возврат) — разбор в ``atolpay.service``.
 
     Идентификатора операции возврата касса не присылает, поэтому ключ строки
     собирается из платежа, суммы и полноты возврата: повторная доставка того же
@@ -209,10 +237,6 @@ def apply_refunded(
     это — два одинаковых по сумме частичных возврата по одному платежу сольются
     в один; в ЛК кассы они видны раздельно.
     """
-    from decimal import Decimal
-
-    from .models import Refund, RefundStatus
-
     amount = Decimal(str(refund_amount or "0"))
     key = f"callback-{reference}-{'full' if full else 'part'}-{amount}"
     rec, created = Refund.objects.get_or_create(
@@ -225,11 +249,7 @@ def apply_refunded(
         },
     )
 
-    payment.status = PaymentStatus.REFUNDED if full else PaymentStatus.PARTIALLY_REFUNDED
-    payment.save(update_fields=["status", *(extra_fields or []), "updated_at"])
-
-    order_status = order_status_after_refund(payment.order_id, payment_id=payment.pk, full=full)
-    Order.objects.filter(pk=payment.order_id).update(payment_status=order_status)
+    apply_refund_status(payment, full=full, extra_fields=extra_fields)
 
     if not created:
         # Повтор уведомления: статусы уже такие, второй раз покупателя не тревожим.

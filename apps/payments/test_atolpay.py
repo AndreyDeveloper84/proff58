@@ -9,24 +9,30 @@
    не должен помечать заказ оплаченным.
 """
 
+from datetime import timedelta
 from decimal import Decimal
 from unittest import mock
 
 import pytest
 from django.test import Client
 from django.urls import reverse
+from django.utils import timezone
 
+from apps.core import events
 from apps.orders.models import FulfillmentStatus, Order, OrderItem
 from apps.orders.models import PaymentStatus as OrderPaymentStatus
 
+from . import refund_requests, services
 from .atolpay import service as atolpay
 from .atolpay.client import AtolPayError, to_kopecks
 from .atolpay.receipt import ReceiptError, build_positions, build_receipt
-from .models import Payment, PaymentProvider, PaymentStatus, Refund
+from .models import Payment, PaymentProvider, PaymentStatus, Refund, RefundStatus
 
 pytestmark = pytest.mark.django_db
 
 CALLBACK_SECRET = "secret-callback-token"
+STATUS = "apps.payments.atolpay.service.payment_status"
+CANCEL_OR_REFUND = "apps.payments.atolpay.service.cancel_or_refund"
 
 
 @pytest.fixture(autouse=True)
@@ -448,6 +454,146 @@ class TestВозвраты:
         paid_order.refresh_from_db()
         assert succeeded.status == PaymentStatus.REFUNDED
         assert paid_order.payment_status == OrderPaymentStatus.REFUNDED
+
+    # ── Возврат кнопкой сайта и уведомление кассы о нём же ──────────────────────
+    # Касса не говорит, о каком возврате уведомляет — о нашем или сделанном в её
+    # кабинете, — а что лежит в amount частичного возврата, документация не уточняет.
+    # Реестр строится только на достоверном: статус /status и собственные строки.
+
+    @staticmethod
+    def site_refund(payment, amount=None):
+        with mock.patch(CANCEL_OR_REFUND, return_value={"status": "success"}):
+            return services.refund(payment, amount)
+
+    @staticmethod
+    def refund_callback(client, code, amount):
+        payload = {k: v for k, v in SUCCESS_PAYLOAD.items() if k != "amount"}
+        payload.update(type="refund", paymentStatus=code)
+        if amount is not None:
+            payload["amount"] = amount
+        with mock.patch(STATUS, return_value={"status": code}):
+            return post_callback(client, payload)
+
+    @staticmethod
+    def own_pending_refund(payment, amount="1000"):
+        return Refund.objects.create(
+            payment=payment,
+            amount=Decimal(amount),
+            currency="RUB",
+            status=RefundStatus.PENDING,
+            idempotency_key=f"refund-{payment.provider_payment_id}-inflight",
+        )
+
+    @pytest.mark.parametrize(
+        "amount", [100000, 500000, None], ids=["сумма возврата", "сумма платежа", "без суммы"]
+    )
+    def test_эхо_собственного_частичного_возврата_не_дублирует_реестр(
+        self, client, succeeded, paid_order, amount, django_capture_on_commit_callbacks
+    ):
+        """Менеджер вернул 1000 ₽ кнопкой, касса прислала уведомление о том же возврате
+        (и повторила его). Раньше появлялась вторая строка: остаток к возврату занижался
+        или уходил в минус, покупатель получал второе уведомление."""
+        self.site_refund(succeeded, Decimal("1000"))
+
+        with (
+            mock.patch.object(events.payment_refunded, "send") as sent,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            self.refund_callback(client, 7, amount)
+            self.refund_callback(client, 7, amount)
+
+        succeeded.refresh_from_db()
+        paid_order.refresh_from_db()
+        assert Refund.objects.filter(payment=succeeded).count() == 1
+        assert refund_requests.remaining_amount(succeeded) == Decimal("4000.00")
+        assert succeeded.status == PaymentStatus.PARTIALLY_REFUNDED
+        assert paid_order.payment_status == OrderPaymentStatus.PARTIALLY_REFUNDED
+        sent.assert_not_called()
+
+    @pytest.mark.parametrize("code", [7, 5], ids=["частичный", "полный"])
+    def test_уведомление_раньше_финализации_собственного_возврата(
+        self, client, succeeded, paid_order, code
+    ):
+        """Гонка: касса уже ответила на /cancel и шлёт уведомление, а наша строка ещё
+        «в обработке» (финализация не закоммичена). Строку реестра пишет возврат,
+        уведомление переводит только статус — второй строки нет."""
+        self.own_pending_refund(succeeded)
+
+        self.refund_callback(client, code, 100000)
+
+        assert Refund.objects.filter(payment=succeeded).count() == 1
+        succeeded.refresh_from_db()
+        paid_order.refresh_from_db()
+        if code == 5:
+            assert succeeded.status == PaymentStatus.REFUNDED
+            assert paid_order.payment_status == OrderPaymentStatus.REFUNDED
+        else:
+            assert succeeded.status == PaymentStatus.PARTIALLY_REFUNDED
+            assert paid_order.payment_status == OrderPaymentStatus.PARTIALLY_REFUNDED
+
+    def test_зависшая_строка_возврата_не_глушит_уведомления(self, client, succeeded):
+        """«В обработке» старше четверти часа — след убитого процесса, а не возврат в
+        полёте: уведомление о настоящем возврате из ЛК должно попасть в реестр."""
+        stale = self.own_pending_refund(succeeded)
+        Refund.objects.filter(pk=stale.pk).update(created_at=timezone.now() - timedelta(hours=1))
+
+        self.refund_callback(client, 7, 100000)
+
+        done = Refund.objects.filter(payment=succeeded, status=RefundStatus.SUCCEEDED)
+        assert [r.amount for r in done] == [Decimal("1000.00")]
+
+    def test_полный_возврат_из_лк_после_частичного_с_сайта_пишет_остаток(
+        self, client, succeeded, paid_order
+    ):
+        """1000 вернули кнопкой, остальное — в кабинете кассы. В реестр идёт остаток, а не
+        amount уведомления (там сумма платежа): реестр сходится к сумме платежа."""
+        self.site_refund(succeeded, Decimal("1000"))
+
+        self.refund_callback(client, 5, 500000)
+
+        rows = Refund.objects.filter(payment=succeeded).order_by("created_at")
+        assert [r.amount for r in rows] == [Decimal("1000.00"), Decimal("4000.00")]
+        assert refund_requests.remaining_amount(succeeded) == 0
+        succeeded.refresh_from_db()
+        paid_order.refresh_from_db()
+        assert succeeded.status == PaymentStatus.REFUNDED
+        assert paid_order.payment_status == OrderPaymentStatus.REFUNDED
+
+    @pytest.mark.parametrize(
+        "amount", [None, 0, 600000], ids=["без суммы", "ноль", "больше остатка"]
+    )
+    def test_частичный_возврат_из_лк_без_правдоподобной_суммы(
+        self, client, succeeded, paid_order, amount, django_capture_on_commit_callbacks
+    ):
+        """Строка на 0 ₽ (так было без amount) или на сумму больше остатка хуже отсутствия
+        строки: статус переводим, реестр не трогаем, покупателя без суммы не уведомляем,
+        в лог — ошибка для сверки с кабинетом кассы."""
+        with (
+            mock.patch.object(atolpay.logger, "error") as error,
+            mock.patch.object(events.payment_refunded, "send") as sent,
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            self.refund_callback(client, 7, amount)
+
+        assert not Refund.objects.filter(payment=succeeded).exists()
+        succeeded.refresh_from_db()
+        paid_order.refresh_from_db()
+        assert succeeded.status == PaymentStatus.PARTIALLY_REFUNDED
+        assert paid_order.payment_status == OrderPaymentStatus.PARTIALLY_REFUNDED
+        error.assert_called_once()
+        sent.assert_not_called()
+
+    def test_частичный_возврат_много_позже_собственного_предупреждает(self, client, succeeded):
+        """Эхо приходит за секунды. Частичный возврат спустя часы после нашего — скорее
+        возврат из ЛК: строку всё равно не пишем (отличить нечем), но предупреждаем."""
+        rec = self.site_refund(succeeded, Decimal("1000"))
+        Refund.objects.filter(pk=rec.pk).update(created_at=timezone.now() - timedelta(hours=2))
+
+        with mock.patch.object(atolpay.logger, "warning") as warning:
+            self.refund_callback(client, 7, 50000)
+
+        assert Refund.objects.filter(payment=succeeded).count() == 1
+        warning.assert_called_once()
 
 
 class TestФискализация:

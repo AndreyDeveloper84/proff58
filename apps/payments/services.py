@@ -24,7 +24,6 @@ from urllib.error import HTTPError
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Sum
 
 from apps.core import events
 from apps.orders.models import Order
@@ -268,14 +267,6 @@ def handle_webhook(payload: dict, *, verify: bool = True) -> None:
         transitions.apply_waiting_capture(payment, extra_fields=["webhook_payload"])
 
 
-def _refunded_total(payment_id: int) -> Decimal:
-    """Сумма успешных возвратов по платежу."""
-    agg = Refund.objects.filter(payment_id=payment_id, status=RefundStatus.SUCCEEDED).aggregate(
-        s=Sum("amount")
-    )
-    return agg["s"] or Decimal("0")
-
-
 def refund(payment: Payment, amount: Decimal | None = None) -> Refund:
     """Создать (частичный) возврат в кассе платежа. Возвращает строку ledger Refund.
 
@@ -290,7 +281,7 @@ def refund(payment: Payment, amount: Decimal | None = None) -> Refund:
     if payment.status not in (PaymentStatus.SUCCEEDED, PaymentStatus.PARTIALLY_REFUNDED):
         raise ValueError("Возврат возможен только для оплаченного платежа")
 
-    remaining = payment.amount - _refunded_total(payment.pk)
+    remaining = payment.amount - transitions.refunded_total(payment.pk)
     # None — «всё, что осталось». Раньше бралась вся сумма платежа: после частичного
     # возврата кнопка «вернуть всё» упиралась в «сумма превышает остаток» (DRF-2736).
     refund_amount = remaining if amount is None else Decimal(amount)
@@ -340,7 +331,7 @@ def refund(payment: Payment, amount: Decimal | None = None) -> Refund:
             provider_refund_id=result.get("id") or payment.provider_order_id or "",
         )
         locked = Payment.objects.select_for_update().get(pk=payment.pk)
-        total_refunded = _refunded_total(locked.pk)
+        total_refunded = transitions.refunded_total(locked.pk)
         is_full = total_refunded >= locked.amount
         locked.status = PaymentStatus.REFUNDED if is_full else PaymentStatus.PARTIALLY_REFUNDED
         locked.save(update_fields=["status", "updated_at"])
