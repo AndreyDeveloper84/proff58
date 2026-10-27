@@ -670,7 +670,9 @@ LOGGING = {
             "level": "INFO",
             "propagate": False,
         },
-        "payments": {
+        # Имя обязано совпадать с пакетом: модули пишут через getLogger(__name__), то есть
+        # как «apps.payments.…». С ключом «payments» журнал оплат простоял пустым с июня.
+        "apps.payments": {
             "handlers": ["console", "payments_file"],
             "level": "INFO",
             "propagate": False,
