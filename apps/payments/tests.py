@@ -298,6 +298,7 @@ def test_endpoint_rejects_get(client):
     assert client.get("/api/payments/webhook/yookassa/").status_code == 405
 
 
+@override_settings(YOOKASSA_SHOP_ID="shop", YOOKASSA_SECRET_KEY="secret")
 @pytest.mark.django_db
 def test_endpoint_invalid_json(client):
     resp = client.post(
@@ -306,6 +307,7 @@ def test_endpoint_invalid_json(client):
     assert resp.status_code == 400
 
 
+@override_settings(YOOKASSA_SHOP_ID="shop", YOOKASSA_SECRET_KEY="secret")
 @pytest.mark.django_db
 @mock.patch("apps.payments.views.handle_webhook", side_effect=RuntimeError("boom"))
 def test_endpoint_error_returns_500(mock_hw, client):
@@ -315,6 +317,56 @@ def test_endpoint_error_returns_500(mock_hw, client):
         content_type="application/json",
     )
     assert resp.status_code == 500
+
+
+@override_settings(YOOKASSA_SHOP_ID="", YOOKASSA_SECRET_KEY="")
+@pytest.mark.django_db
+@mock.patch("apps.payments.views.handle_webhook")
+def test_endpoint_без_ключей_закрыт(mock_hw, client):
+    """Ключей ЮKassa нет — проверить уведомление нечем. Вход закрыт, как у АТОЛ без
+    секрета, а не «пускаем всех»: иначе по ответу видно, есть ли платёж с таким id."""
+    resp = client.post(
+        "/api/payments/webhook/yookassa/",
+        data=json.dumps({"event": "payment.succeeded", "object": {"id": "yoo_test_123"}}),
+        content_type="application/json",
+    )
+    assert resp.status_code == 403
+    mock_hw.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_webhook_не_трогает_платёж_другой_кассы(order):
+    """У АТОЛ provider_payment_id — наш orderId. Уведомление ЮKassa с таким id не должно
+    ни менять платёж АТОЛ, ни отвечать иначе, чем на неизвестный id."""
+    atol = Payment.objects.create(
+        order=order,
+        provider=PaymentProvider.ATOLPAY,
+        provider_order_id="P-TEST-001",
+        provider_payment_id="P-TEST-001",
+        method=PaymentMethod.ATOLPAY,
+        status=PaymentStatus.PENDING,
+        amount=order.total,
+        currency="RUB",
+        idempotency_key="atolpay-P-TEST-001",
+    )
+
+    handle_webhook(
+        {
+            "event": "payment.succeeded",
+            "object": {
+                "id": "P-TEST-001",
+                "status": "succeeded",
+                "paid": True,
+                "amount": {"value": "5000.00", "currency": "RUB"},
+            },
+        },
+        verify=False,
+    )
+
+    atol.refresh_from_db()
+    order.refresh_from_db()
+    assert atol.status == PaymentStatus.PENDING
+    assert order.payment_status == OrderPaymentStatus.PENDING
 
 
 # ═══════════════ CREATE PAYMENT — идемпотентность ═══════════════
