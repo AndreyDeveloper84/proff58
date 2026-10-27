@@ -149,6 +149,42 @@ class TestСостоянияЗаказа:
 
 
 class TestКассаНедоступна:
+    @pytest.mark.parametrize(
+        "payment_status", [OrderPaymentStatus.REFUNDED, OrderPaymentStatus.PARTIALLY_REFUNDED]
+    )
+    @mock.patch("apps.payments.atolpay.service.register_payment", return_value=ATOLPAY_REPLY)
+    def test_после_возврата_денег_повторно_не_оплачивают(self, api, client, payment_status):
+        """Кнопки на витрине нет, но ручка доступна напрямую: второй платёж на полную
+        сумму и второй чек по возвращённому заказу регистрировать нельзя."""
+        order = make_order(payment_status=payment_status)
+
+        resp = client.post(f"{url(order)}?t={order.access_token}")
+
+        assert resp.status_code == 409
+        assert resp.json()["code"] == "refunded"
+        api.assert_not_called()
+        assert not Payment.objects.filter(order=order).exists()
+
+    def test_отменённый_и_возвращённый_заказ_это_отмена(self, client):
+        """Обычный путь «отмена → возврат»: причина для покупателя — «заказ отменён»."""
+        order = make_order(
+            payment_status=OrderPaymentStatus.REFUNDED,
+            fulfillment_status=FulfillmentStatus.CANCELLED,
+        )
+
+        resp = client.post(f"{url(order)}?t={order.access_token}")
+
+        assert resp.status_code == 409
+        assert resp.json()["code"] == "canceled"
+
+    def test_просроченная_оплата_отсекается_явно(self, client):
+        order = make_order(payment_status=OrderPaymentStatus.EXPIRED)
+
+        resp = client.post(f"{url(order)}?t={order.access_token}")
+
+        assert resp.status_code == 409
+        assert resp.json()["code"] == "payment_window_closed"
+
     def test_выключенная_оплата_отвечает_понятно(self, payments_off, client):
         order = make_order()
 

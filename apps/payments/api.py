@@ -40,6 +40,22 @@ logger = logging.getLogger(__name__)
 # не должен, иначе деньги приходят за то, чего не будет.
 _UNPAYABLE_FULFILLMENT = {FulfillmentStatus.CANCELLED}
 
+# Деньги по заказу уже возвращали — новый платёж на полную сумму дал бы вторую оплату
+# и второй чек. Витрина кнопку прячет (canPayOnline требует pending), но ручка
+# доступна и напрямую. Просроченная оплата на практике закрыта и отменой заказа, и
+# гейтом «не онлайн» у B2B-счёта — здесь она отсекается явно, а не косвенно.
+_REFUNDED_DETAIL = (
+    "По этому заказу уже был возврат денег. Чтобы купить снова, оформите новый заказ."
+)
+_UNPAYABLE_PAYMENT_STATUSES = {
+    OrderPaymentStatus.REFUNDED: ("refunded", _REFUNDED_DETAIL),
+    OrderPaymentStatus.PARTIALLY_REFUNDED: ("refunded", _REFUNDED_DETAIL),
+    OrderPaymentStatus.EXPIRED: (
+        "payment_window_closed",
+        "Срок оплаты этого заказа истёк. Оформите заказ заново или свяжитесь с нами — поможем.",
+    ),
+}
+
 # Способ оплаты заказа — снимок выбора на витрине ("online"/"invoice"), а не код
 # провайдера: онлайн-касса у заказа одна, и её название в поле не хранится.
 ONLINE_PAYMENT_METHOD = "online"
@@ -94,6 +110,9 @@ class OrderPaymentView(APIView):
                 {"detail": "Заказ отменён, оплатить его нельзя.", "code": "canceled"},
                 status=status.HTTP_409_CONFLICT,
             )
+        if order.payment_status in _UNPAYABLE_PAYMENT_STATUSES:
+            code, detail = _UNPAYABLE_PAYMENT_STATUSES[order.payment_status]
+            return Response({"detail": detail, "code": code}, status=status.HTTP_409_CONFLICT)
         if order.delivery_calc_status == DeliveryCalcStatus.MANUAL_REQUIRED:
             # DRF-2299: итог без доставки — предварительный. Платёж на него ушёл бы
             # в кассу с чеком без доставки, а доплату потом взять нечем.
