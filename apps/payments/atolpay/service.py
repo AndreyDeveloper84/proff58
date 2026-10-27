@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
@@ -31,7 +32,14 @@ from django.utils import timezone
 from apps.orders.models import Order
 
 from .. import transitions
-from ..models import Payment, PaymentMethod, PaymentProvider, PaymentStatus
+from ..models import (
+    Payment,
+    PaymentMethod,
+    PaymentProvider,
+    PaymentStatus,
+    Refund,
+    RefundStatus,
+)
 from .client import AtolPayError, cancel_payment, payment_status, register_payment, to_kopecks
 from .receipt import build_receipt
 
@@ -69,6 +77,15 @@ _LIVE_STATUSES = (PaymentStatus.PENDING, PaymentStatus.WAITING_CAPTURE)
 
 #: Максимум попыток подобрать свободный orderId, если касса знает такой заказ.
 _MAX_ORDER_ID_ATTEMPTS = 5
+
+#: Собственный возврат «в полёте»: строка ``refund-…`` ещё PENDING. Дольше запрос к
+#: кассе не живёт (таймаут 15 с); строка старше — след убитого процесса, а не возврат,
+#: и глушить ею уведомления о настоящих возвратах нельзя.
+_OWN_REFUND_IN_FLIGHT = timedelta(minutes=15)
+
+#: Эхо собственного возврата приходит за секунды. Уведомление о частичном возврате
+#: много позже последнего нашего — скорее возврат из ЛК кассы: пишем предупреждение.
+_OWN_REFUND_ECHO_GRACE = timedelta(hours=1)
 
 # Keep only fields that are known to be useful for payment/fiscal diagnostics.
 # Unknown provider fields must not be persisted automatically.
@@ -427,18 +444,98 @@ def _apply_payment_callback(
             extra_fields=["webhook_payload", "webhook_payload_at"],
         )
     elif target in (PaymentStatus.REFUNDED, PaymentStatus.PARTIALLY_REFUNDED):
-        full = target == PaymentStatus.REFUNDED
-        transitions.apply_refunded(
-            payment,
-            refund_amount=_callback_amount(payload) or (payment.amount if full else Decimal("0")),
-            full=full,
-            reference=order_id,
-            extra_fields=["webhook_payload", "webhook_payload_at"],
-        )
+        _apply_refund_callback(payment, payload, order_id, full=target == PaymentStatus.REFUNDED)
     elif target == PaymentStatus.WAITING_CAPTURE:
         transitions.apply_waiting_capture(
             payment, extra_fields=["webhook_payload", "webhook_payload_at"]
         )
+
+
+def _apply_refund_callback(payment: Payment, payload: dict, reference: str, *, full: bool) -> None:
+    """Уведомление о возврате: строка реестра — только для возврата, которого сайт не делал.
+
+    Касса шлёт уведомление и о возврате кнопкой сайта (``services.refund`` уже записал
+    строку ``refund-…``), и о возврате из своего личного кабинета — и не говорит, о
+    каком именно: идентификатора операции у неё нет, а что лежит в ``amount`` при
+    частичном возврате, документация не уточняет. Раньше эхо собственного частичного
+    возврата писало вторую строку, реестр удваивался, а остаток к возврату уходил в
+    минус. Решение строится только на достоверном: статус с ``/status`` и собственные
+    строки реестра.
+
+    1. Собственный возврат ещё проводится (строка PENDING) — реестр пишет он, здесь
+       только статус. Закрывает гонку «уведомление пришло раньше финализации».
+    2. Частичный возврат при собственных успешных возвратах — эхо собственного:
+       только статус. Цена: частичный возврат из ЛК по платежу, который уже возвращали
+       с сайта, в реестр не попадёт (в логе предупреждение); лишний возврат сверх
+       остатка отвергнет сама касса.
+    3. Частичный возврат из ЛК (собственных нет) — строка на сумму из уведомления,
+       если она правдоподобна; иначе только статус и ошибка в лог: строка на 0 ₽ с
+       уведомлением покупателю хуже отсутствия строки.
+    4. Полный возврат — строка на остаток платежа: реестр по построению сходится к
+       сумме платежа, чему бы ни равнялся ``amount``.
+    """
+    extra = ["webhook_payload", "webhook_payload_at"]
+    now = timezone.now()
+    own = Refund.objects.filter(payment=payment, idempotency_key__startswith="refund-")
+
+    if own.filter(
+        status=RefundStatus.PENDING, created_at__gte=now - _OWN_REFUND_IN_FLIGHT
+    ).exists():
+        logger.info(
+            "АТОЛ Pay: возврат по платежу %s сейчас проводит сайт — строку реестра пишет он",
+            reference,
+        )
+        transitions.apply_refund_status(payment, full=full, extra_fields=extra)
+        return
+
+    remaining = payment.amount - transitions.refunded_total(payment.pk)
+    amount = _callback_amount(payload)
+
+    if full:
+        if remaining <= 0:
+            transitions.apply_refund_status(payment, full=True, extra_fields=extra)
+            return
+        if amount is not None and to_kopecks(amount) != to_kopecks(remaining):
+            logger.warning(
+                "АТОЛ Pay: полный возврат по платежу %s — в уведомлении %s, остаток %s; "
+                "в реестр идёт остаток",
+                reference,
+                amount,
+                remaining,
+            )
+        transitions.apply_refunded(
+            payment, refund_amount=remaining, full=True, reference=reference, extra_fields=extra
+        )
+        return
+
+    last_own = own.filter(status=RefundStatus.SUCCEEDED).order_by("-created_at").first()
+    if last_own is not None:
+        log = logger.warning if last_own.created_at < now - _OWN_REFUND_ECHO_GRACE else logger.info
+        log(
+            "АТОЛ Pay: частичный возврат по платежу %s при собственном возврате от %s — "
+            "считаем эхом, строку реестра не пишем; если возврат делали в ЛК кассы, "
+            "сверьте реестр с кабинетом",
+            reference,
+            last_own.created_at,
+        )
+        transitions.apply_refund_status(payment, full=False, extra_fields=extra)
+        return
+
+    if amount is None or amount <= 0 or amount > remaining:
+        logger.error(
+            "АТОЛ Pay: частичный возврат из ЛК кассы по платежу %s без правдоподобной суммы "
+            "(в уведомлении %s, остаток %s): статус переведён, строка реестра не создана — "
+            "сверьте с кабинетом кассы",
+            reference,
+            amount,
+            remaining,
+        )
+        transitions.apply_refund_status(payment, full=False, extra_fields=extra)
+        return
+
+    transitions.apply_refunded(
+        payment, refund_amount=amount, full=False, reference=reference, extra_fields=extra
+    )
 
 
 def _callback_amount(payload: dict) -> Decimal | None:
