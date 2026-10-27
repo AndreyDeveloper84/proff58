@@ -66,6 +66,7 @@ class PaymentAdmin(TimestampColumnsMixin, admin.ModelAdmin):
         "confirmation_url",
         "idempotency_key",
         "webhook_payload",
+        "webhook_payload_at",
         "paid_at",
         "receipt_id",
         "receipt_status",
@@ -75,6 +76,13 @@ class PaymentAdmin(TimestampColumnsMixin, admin.ModelAdmin):
     )
 
     def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        # Платёж — след движения денег. После удаления оплаченный заказ остаётся
+        # «оплачен» без платежа, а оплата по удалённому ожидающему платежу приходит
+        # как «неизвестный платёж» без строки в учёте (так уже случилось 22.09.2026).
+        # Ненужный платёж закрывают возвратом, а не удалением.
         return False
 
 
