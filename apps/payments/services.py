@@ -44,6 +44,13 @@ logger = logging.getLogger(__name__)
 YOOKASSA_API = "https://api.yookassa.ru/v3"
 
 
+def yookassa_configured() -> bool:
+    """Есть ли ключи ЮKassa. Без них ни создать платёж, ни проверить уведомление нельзя."""
+    return bool(
+        getattr(settings, "YOOKASSA_SHOP_ID", "") and getattr(settings, "YOOKASSA_SECRET_KEY", "")
+    )
+
+
 def _yookassa_request(
     method: str, path: str, body: dict | None = None, idempotence_key: str = ""
 ) -> dict:
@@ -178,7 +185,12 @@ def handle_webhook(payload: dict, *, verify: bool = True) -> None:
         return
 
     try:
-        payment = Payment.objects.select_for_update().get(provider_payment_id=yookassa_id)
+        # Только платежи ЮKassa: у АТОЛ provider_payment_id равен нашему orderId, и
+        # без фильтра чужое уведомление блокировало бы строку АТОЛ-платежа, а ответ
+        # выдавал бы, есть ли такой платёж.
+        payment = Payment.objects.select_for_update().get(
+            provider=PaymentProvider.YOOKASSA, provider_payment_id=yookassa_id
+        )
     except Payment.DoesNotExist:
         logger.warning("YooKassa webhook: unknown payment %s", yookassa_id)
         return

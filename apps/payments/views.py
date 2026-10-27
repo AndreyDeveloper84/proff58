@@ -20,7 +20,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
 from .atolpay.service import handle_callback
-from .services import handle_webhook
+from .services import handle_webhook, yookassa_configured
 
 logger = logging.getLogger(__name__)
 
@@ -29,8 +29,15 @@ logger = logging.getLogger(__name__)
 @require_POST
 def yookassa_webhook(request):
     """Принимает уведомления от ЮKassa."""
-    if not getattr(settings, "PAYMENTS_ENABLED", True):
+    if not getattr(settings, "PAYMENTS_ENABLED", False):
         return JsonResponse({"error": "payments disabled"}, status=503)
+
+    # Без ключей ЮKassa уведомление проверить нечем, а непроверенный вход — это
+    # анонимный доступ к строкам платежей (по ответу видно, есть ли такой id).
+    # Та же логика, что у пустого секрета АТОЛ: касса не настроена — вход закрыт.
+    if not yookassa_configured():
+        logger.warning("ЮKassa webhook при ненастроенной кассе отвергнут")
+        return JsonResponse({"error": "forbidden"}, status=403)
 
     try:
         payload = json.loads(request.body)
@@ -50,7 +57,7 @@ def yookassa_webhook(request):
 @require_POST
 def atolpay_callback(request):
     """Принимает уведомления АТОЛ Pay (оплата, отмена, возврат, фискализация)."""
-    if not getattr(settings, "PAYMENTS_ENABLED", True):
+    if not getattr(settings, "PAYMENTS_ENABLED", False):
         return JsonResponse({"error": "payments disabled"}, status=503)
 
     expected = getattr(settings, "ATOLPAY_CALLBACK_TOKEN", "")
