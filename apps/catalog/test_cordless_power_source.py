@@ -101,3 +101,35 @@ def test_cordless_extension_power_source(rules, tool_type, name, expected):
 def test_cordless_original_name_regression(rules, tool_type, name):
     values = {value.slug: value for value in rules.extract(tool_type, name)}
     assert values["power_source"].option_slug == "battery"
+
+
+@pytest.mark.parametrize(
+    "tool_type,name,expected",
+    [
+        (
+            "obor-moyki",
+            "Мойка без нагрева воды Karcher K 5 Full control 220В, "
+            "2100Вт, 500л/ч, 145 бар, катушка 10 м. шланг",
+            "mains",
+        ),
+        ("bp-trimmery", "Триммер аккумуляторный с ножом", "battery"),
+        ("bp-trimmery", "Триммер аккумуляторный, нож и катушка", "battery"),
+        ("hoz-sekatory", "Секатор аккумуляторный, зарядное устройство", "battery"),
+        ("bp-vozdukhoduvki", "Воздуходувка аккум с насадкой", "battery"),
+        ("hoz-opryskivateli", "Опрыскиватель аккумуляторный с адаптером", "battery"),
+        ("bp-trimmery", "Катушка для аккумуляторного триммера", None),
+        ("bp-trimmery", "Нож для аккумуляторного триммера", None),
+        ("bp-trimmery", "Сменная катушка для триммера аккум", None),
+        ("obor-moyki", "Адаптер для мойки 220В", None),
+        ("hoz-sekatory", "Зарядное устройство аккумуляторное", None),
+        ("bp-vozdukhoduvki", "Аккумуляторная насадка", None),
+    ],
+)
+def test_accessory_guard_distinguishes_tool_from_kit(rules, tool_type, name, expected):
+    values = {value.slug: value for value in rules.extract(tool_type, name)}
+    actual = values.get("power_source")
+    if expected is None:
+        assert actual is None
+    else:
+        assert actual is not None
+        assert actual.option_slug == expected
